@@ -13,9 +13,8 @@ from sentence_transformers import SentenceTransformer
 import faiss
 import ollama
 import requests
-from typing import List, Dict  # 添加这行导入
-
-
+import json
+from typing import List, Dict  
 
 
 # ----------------------
@@ -35,7 +34,7 @@ def extract_text_from_docx(docx_path: str) -> str:
 # ----------------------
 # 第二步：文本分块处理
 # ----------------------
-def chunk_text(text: str, source: str) -> list:
+def chunk_text(text: str, source: str, headings: list) -> list:
     """将长文本分割为语义块"""
     # 专为软件标书优化的分块配置
     splitter = RecursiveCharacterTextSplitter(
@@ -44,7 +43,7 @@ def chunk_text(text: str, source: str) -> list:
         chunk_overlap=0, # 不需要重叠（段落天然独立）
         
         # 分割符优先级（严格按段落分割）
-        separators=["\n\n", "\n", ""], # 优先用空行分割
+        separators=["\n\n"], # 优先用空行分割
         
         # 质量控制
         keep_separator=True,  # 保留换行符便于定位
@@ -55,11 +54,18 @@ def chunk_text(text: str, source: str) -> list:
     )
     # all_texts每块包含的内容：source_file原始文件；content该块文件内容；paragraph_id段落id；headings段落标题
     chunks = splitter.split_text(text)
+
+    with open('chunks-v1.txt', 'a') as f:
+        for chunk in chunks:
+            f.write(f"\n\n=== 块ID:  ===\n")
+            f.write(chunk)
     return [{
         "content": chunk,
         "source": source,
         "paragraph_id": f"{source}#para_{i}",
     } for i, chunk in enumerate(chunks)]
+
+
 
 # ----------------------
 # 第三步：向量生成
@@ -67,15 +73,13 @@ def chunk_text(text: str, source: str) -> list:
 def generate_embeddings(chunks: list) -> np.ndarray:
     """为所有文本块生成嵌入向量（Ollama适配版）"""
     print("正在通过Ollama生成文本嵌入向量...")
-    import requests
-    import json
     
     texts = [c["content"] for c in chunks]
     embeddings = []
     
     # Ollama配置
     OLLAMA_HOST = "http://localhost:11434"
-    MODEL_NAME = "nomic-embed-text"
+    MODEL_NAME = "bge-m3:567m"
     
     for text in texts:
         response = requests.post(
@@ -94,7 +98,9 @@ def generate_embeddings(chunks: list) -> np.ndarray:
     
     # 关键调整：转换为numpy数组并手动标准化
     embeddings = np.array(embeddings, dtype='float32')
-    # faiss.normalize_L2(embeddings)  # 必须添加的标准化步骤
+    faiss.normalize_L2(embeddings)  # 必须添加的标准化步骤
+    # test
+    print("向量范数示例:", np.linalg.norm(embeddings[0]))  # 应为1.0（L2标准化后）
     
     return embeddings
 
@@ -113,13 +119,13 @@ def build_faiss_index(embeddings: np.ndarray) -> faiss.Index:
 # ----------------------
 # 第五步：查询处理
 # ----------------------
-def process_query(query: str, index: faiss.Index, chunks: List[Dict], top_k: int = 3) -> List[Dict]:
+def process_query(query: str, index: faiss.Index, chunks: List[Dict], top_k: int = 5) -> List[Dict]:
     """处理用户查询并返回结果"""
     try:
         response = requests.post(
             "http://localhost:11434/api/embeddings",
             json={
-                "model": "nomic-embed-text",
+                "model": "bge-m3:567m",
                 "prompt": query,
                 "options": {"embedding_only": True}
             },
@@ -128,8 +134,17 @@ def process_query(query: str, index: faiss.Index, chunks: List[Dict], top_k: int
         
         query_embedding = np.array([response.json()["embedding"]], dtype='float32')
         faiss.normalize_L2(query_embedding)
+
+        # test
+        # print("查询向量范数:", np.linalg.norm(query_embedding))  
         
         distances, indices = index.search(query_embedding, top_k)
+
+        # 在 process_query() 中添加
+        # print("\n=== 原始检索结果 ===")
+        # for i in indices[0]:
+        #     print(f"ID: {i}, 原始内容: {chunks[i]['content'][:100]}...")
+
         return [{
             "content": chunks[i]["content"],
             "source": chunks[i]["source"],
@@ -149,7 +164,7 @@ def main():
     os.makedirs(DOCX_DIR, exist_ok=True)
 
     # === 第一步：提取文本 ===
-    print("\n=== 文本提取阶段 ===")
+    
     all_texts = []
     for filename in os.listdir(DOCX_DIR):
         if filename.endswith('.docx'):
@@ -164,18 +179,21 @@ def main():
     print("\n=== 文本分块阶段 ===")
     all_chunks = []
     for doc in all_texts:
-        all_chunks.extend(chunk_text(doc["content"], doc["source_file"]))
+        all_chunks.extend(chunk_text(doc["content"], doc["source_file"], doc["headings"])) # v2
     print(f"共生成 {len(all_chunks)} 个文本块")
+
+    # chunks导出
+    with open("output.txt", "w", encoding="utf-8") as f:
+        for chunk in all_chunks:
+            f.write(chunk["content"] + "\n\n")  # 每个 chunk 用两个换行符分隔
 
     # === 第三步：向量生成 ===
     embeddings = generate_embeddings(all_chunks)
-
-    # print(embeddings.shape) 
+    embeddings = embeddings.astype('float32')    # print(embeddings.shape) 
     # print(type(embeddings))
 
     # === 第四步：索引构建 ===
     index = build_faiss_index(embeddings)
-    print(index)
 
     # === 第五步：交互查询 ===
     print("\n=== 检索系统就绪 ===")
@@ -189,10 +207,11 @@ def main():
         
         print(f"\n找到 {len(results)} 条相关结果:")
         for i, res in enumerate(results, 1):
-            print(f"{i}. 【相似度: {res['score']:.2f}】")
-            print(f"   内容: {res['content'][:150]}...")
-            print(f"   来源: {res['source']}\n")
-
+            print(f"---- {i}. 相似度: {res['score']:.2f} ----")
+            print(f"> {res['content'][:500]}...")
+            print(f"来源: {res['source']}\n")
+    
+    # test
 
 
 if __name__ == "__main__":
